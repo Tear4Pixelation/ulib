@@ -62,6 +62,13 @@ public:
   //  encoded bytes and no pixels; at most a couple are held at once, the oldest dropped first.  Returns
   //  true if a decode is pending or was started.  A no-op without threads (wasm).
   bool prefetchDecode() const;
+  // For drawing without waiting (the canvas on screen): true if bytesOnce() would not have to decode here -
+  //  the pixels are there, the decode-ahead worker has finished them, or there is nothing to decode.  Else
+  //  the worker is given the image (prefetchDecode) and false comes back: draw a placeholder, and draw the
+  //  image once decodedHook says a decode finished.  Always true without threads (wasm).
+  bool decodeReadyOrStart() const;
+  // called on the worker thread whenever a decode-ahead job has finished (thread-safe code only)
+  static void (*decodedHook)();
 
   void fill(unsigned int color);
   void fillRect(Rect rect, unsigned int color);

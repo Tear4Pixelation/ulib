@@ -1,4 +1,5 @@
 #include <string.h>
+#include <climits>
 #include <mutex>
 #include <memory>
 #include <type_traits>
@@ -140,6 +141,8 @@ Painter::~Painter()
     delete targetImage;
   }
 #endif
+  for(auto& pending : pendingUploads)
+    free(pending.second.bytes);
   if(this == cachingPainter)
     cachingPainter = NULL;
 }
@@ -635,6 +638,31 @@ void Painter::drawImage(const Rect& dest, const Image& image, Rect src, int flag
     cached->second.lastFrame = frameCount;
   }
   else {
+    // a texture still being uploaded in parts (continueUploads): left out again while deferring, otherwise
+    //  finished now - a drawing that is kept never misses the image
+    int uploading = this == cachingPainter && cachedHandle >= 0 && pendingUploads.count(cachedHandle) ? cachedHandle
+        : this == cachingPainter && mapKey && image.painterHandle >= 0 && pendingUploads.count(image.painterHandle)
+        ? image.painterHandle : -1;
+    if(uploading >= 0) {
+      if(deferImageDecode) {
+        ++deferredImages;
+        return;
+      }
+      finishUpload(uploading);
+    }
+    // not decoded yet, and no plain texture to reuse: draw nothing now rather than decode on this frame
+    if(deferImageDecode && this == cachingPainter && !image.data && int64_t(image.width)*image.height >= 512*512
+        && !(image.painterHandle >= 0 && imgCache.count(image.painterHandle)) && !image.decodeReadyOrStart()) {
+      ++deferredImages;
+      return;
+    }
+  }
+  cached = this == cachingPainter && cachedHandle >= 0 ? imgCache.find(cachedHandle) : imgCache.end();
+  if(cached != imgCache.end()) {
+    handle = cachedHandle;
+    cached->second.lastFrame = frameCount;
+  }
+  else {
     //flags |= NVG_IMAGE_GENERATE_MIPMAPS; ... just seemed to make things more blurry
     flags |= sRGB() ? NVG_IMAGE_SRGB : 0;
     flags |= (this != cachingPainter) ? NVG_IMAGE_DISCARD : 0;
@@ -657,8 +685,26 @@ void Painter::drawImage(const Rect& dest, const Image& image, Rect src, int flag
     bool reuse = plain != imgCache.end();
     if(reuse)
       plain->second.lastFrame = frameCount;
+    // a big texture made from freshly decoded pixels, while deferring: created empty and filled a band of
+    //  rows per frame (continueUploads), so no frame stalls on the whole upload - left out until complete
+    const bool inParts = !reuse && deferImageDecode && uploadBytesPerFrame > 0 && this == cachingPainter
+        && bytes != image.data && int64_t(image.width)*image.height >= 512*512;
     handle = reuse ? image.painterHandle
-        : nvgCreateImageRGBA(vg, image.width, image.height, flags, bytes);
+        : nvgCreateImageRGBA(vg, image.width, image.height, flags, inParts ? NULL : bytes);
+    if(inParts && handle > 0) {
+      pendingUploads[handle] = PendingUpload{bytes, image.width, image.height, 0, image.dataLen()};
+      if(mapKey) {
+        if(image.mappedHandle >= 0)
+          invalidateImage(image.mappedHandle, image.dataLen());
+        image.mappedHandle = handle;
+        image.mappedKey = mapKey;
+      }
+      else
+        image.painterHandle = handle;
+      ++deferredImages;
+      setFillBrush(currState().fillBrush);
+      return;
+    }
     if(bytes != image.data) free(bytes);
     if(this == cachingPainter && !reuse) {
       if(mapKey) {
@@ -693,6 +739,13 @@ void Painter::invalidateImage(int handle, int len)
   // an image never drawn by the caching painter (handle -1) must not touch its cache: it may be on a thread
   if(handle < 0 || !cachingPainter)
     return;
+  auto pending = cachingPainter->pendingUploads.find(handle);
+  if(pending != cachingPainter->pendingUploads.end()) {
+    free(pending->second.bytes);
+    cachingPainter->pendingUploads.erase(pending);
+    nvgDeleteImage(cachingPainter->vg, handle);
+    return;
+  }
   auto it = cachingPainter->imgCache.find(handle);
   if(it != cachingPainter->imgCache.end()) {
     cachingPainter->cachedBytes -= it->second.bytes;
@@ -701,14 +754,60 @@ void Painter::invalidateImage(int handle, int len)
   }
 }
 
+// one band of rows of a part upload; true once the texture is complete (then it joins imgCache)
+bool Painter::uploadRows(int handle, PendingUpload& upload, int maxBytes)
+{
+  const int rowBytes = upload.width*4;
+  int rows = std::min(upload.height - upload.nextRow, std::max(1, maxBytes/rowBytes));
+  // the backends take the whole image's pixels and pick the rows out (GL: UNPACK_SKIP_ROWS)
+  NVGparams* params = nvgInternalParams(vg);
+  params->renderUpdateTexture(params->userPtr, handle, 0, upload.nextRow, upload.width, rows, upload.bytes);
+  upload.nextRow += rows;
+  if(upload.nextRow < upload.height)
+    return false;
+  free(upload.bytes);
+  imgCache[handle] = CachedImage{upload.len, frameCount};
+  cachedBytes += upload.len;
+  return true;
+}
+
+void Painter::finishUpload(int handle)
+{
+  auto it = pendingUploads.find(handle);
+  if(it == pendingUploads.end())
+    return;
+  uploadRows(handle, it->second, INT_MAX);
+  pendingUploads.erase(it);
+}
+
+int Painter::continueUploads()
+{
+  int completed = 0;
+  int budget = uploadBytesPerFrame;
+  for(auto it = pendingUploads.begin(); it != pendingUploads.end() && budget > 0;) {
+    PendingUpload& upload = it->second;
+    int before = upload.nextRow;
+    bool done = uploadRows(it->first, upload, budget);
+    budget -= (upload.nextRow - before)*upload.width*4;
+    if(!done)
+      break;
+    it = pendingUploads.erase(it);
+    ++completed;
+  }
+  return completed;
+}
+
 bool Painter::isImageCached(const Image& image)
 {
   Painter* cache = cachingPainter;
   if(!cache)
     return false;
   // imgCache is keyed by texture handle (LRU eviction, so handles are not a contiguous range)
-  return (image.painterHandle >= 0 && cache->imgCache.count(image.painterHandle))
-      || (image.mappedHandle >= 0 && cache->imgCache.count(image.mappedHandle));
+  //  - a texture still being uploaded in parts counts: its pixels are no longer in the Image
+  auto has = [cache](int handle) {
+    return handle >= 0 && (cache->imgCache.count(handle) || cache->pendingUploads.count(handle));
+  };
+  return has(image.painterHandle) || has(image.mappedHandle);
 }
 
 void Painter::setAtlasTextThreshold(float thresh)

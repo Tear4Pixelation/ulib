@@ -261,7 +261,9 @@ struct DecodeJob {
 };
 
 struct DecodeAhead {
-  static constexpr size_t MAX_JOBS = 2;  // the pages either side of the view; ~35 MB each at 300 DPI
+  // the pages either side of the view, plus one for a page drawn without waiting (decodeReadyOrStart);
+  //  ~35 MB each at 300 DPI
+  static constexpr size_t MAX_JOBS = 3;
   std::mutex mutex;
   std::condition_variable wake;  // worker: a job was queued
   std::condition_variable done;  // bytesOnce(): a running job finished
@@ -318,6 +320,8 @@ struct DecodeAhead {
           job->pixels = pixels;
       }
       done.notify_all();
+      if(Image::decodedHook)
+        Image::decodedHook();
     }
   }
 
@@ -350,8 +354,13 @@ bool Image::prefetchDecode() const
   std::lock_guard<std::mutex> lock(ahead->mutex);
   if(ahead->find(encData.data(), encData.size()) != ahead->jobs.end())
     return true;
-  if(ahead->jobs.size() >= DecodeAhead::MAX_JOBS)
-    ahead->release(ahead->jobs.begin());
+  if(ahead->jobs.size() >= DecodeAhead::MAX_JOBS) {
+    // a finished job goes first: a pending one is wanted on screen (decodeReadyOrStart), and dropping it
+    //  would leave its page waiting for a decode that never comes
+    auto victim = std::find_if(ahead->jobs.begin(), ahead->jobs.end(),
+        [](const std::shared_ptr<DecodeJob>& job) { return job->state == DecodeJob::DONE; });
+    ahead->release(victim != ahead->jobs.end() ? victim : ahead->jobs.begin());
+  }
   auto job = std::make_shared<DecodeJob>();
   job->key = encData.data();
   job->keyLen = encData.size();
@@ -365,6 +374,27 @@ bool Image::prefetchDecode() const
   }
   ahead->wake.notify_one();
   return true;
+#endif
+}
+
+void (*Image::decodedHook)() = NULL;
+
+bool Image::decodeReadyOrStart() const
+{
+#ifdef IMAGE_NO_THREADS
+  return true;
+#else
+  if(data || encData.empty())
+    return true;
+  {
+    DecodeAhead* ahead = decodeAhead();
+    std::lock_guard<std::mutex> lock(ahead->mutex);
+    auto it = ahead->find(encData.data(), encData.size());
+    if(it != ahead->jobs.end())
+      return (*it)->state == DecodeJob::DONE;
+  }
+  prefetchDecode();
+  return false;
 #endif
 }
 

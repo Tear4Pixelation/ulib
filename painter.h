@@ -138,12 +138,31 @@ public:
   //  so a working set larger than the cap stays put instead of being uploaded again every frame
   struct CachedImage { int bytes; unsigned int lastFrame; };
   std::unordered_map<int, CachedImage> imgCache;
+  // textures created empty and being filled in parts (uploadBytesPerFrame), by handle; not in imgCache yet
+  struct PendingUpload { unsigned char* bytes; int width, height, nextRow, len; };
+  std::unordered_map<int, PendingUpload> pendingUploads;
+  bool uploadRows(int handle, PendingUpload& upload, int maxBytes);
+  void finishUpload(int handle);
   int cachedBytes = 0;
   unsigned int frameCount = 0;
   // draw an image much larger than its destination from a smaller copy made once (and kept, encoded) - for
   //  small software renders (page thumbnails): decoding a page scan at full size was most of their cost.
   //  Never set for exports or Image::scaled(), whose output must not change.
   bool useImageProxies = false;
+  // Draw without waiting for a decode (the canvas on screen, and only the caching painter): a big image whose
+  //  pixels are not decoded yet is not drawn - what is under it shows, the page's paper - and is handed to the
+  //  decode-ahead worker (Image::decodeReadyOrStart); deferredImages counts them, so the caller can draw
+  //  again once Image::decodedHook fires.  Never set for exports, thumbnails or anything kept.
+  bool deferImageDecode = false;
+  int deferredImages = 0;
+  // > 0: while deferring, a big freshly decoded image is uploaded in bands of rows, this many bytes a frame
+  //  (continueUploads, called by the owner at the start of each frame with the GL context current), and
+  //  left out of the drawing until its texture is complete.  A draw that does not defer finishes the
+  //  upload on the spot (finishUpload).
+  int uploadBytesPerFrame = 0;
+  // uploads the next bands; returns how many textures were completed (repaint what left them out)
+  int continueUploads();
+  bool hasPendingUploads() const { return !pendingUploads.empty(); }
 
   enum CreateFlags { PAINT_NULL = 0, PAINT_SW = 1, PAINT_GL = 2, /*PAINT_VTEX = 3,*/ PAINT_MASK = 3,
       PRIVATE_FONTS = 1<<2, NO_TEXT = 1<<3, MULTITHREAD = 1<<4, SRGB_AWARE = 1<<5, SW_NO_XC = 1<<6,
