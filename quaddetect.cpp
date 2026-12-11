@@ -562,6 +562,161 @@ static bool pickPageQuad(const GreyImage& grey, const GradientImage& gradient,
   return bestScore > 0;
 }
 
+// Full resolution refinement.  Everything above runs on a ~480 px image, so a corner is only as good as
+//  one working pixel: 8-9 px on a 12 MP photo, which shows as a sliver of desk along the scan's edge.
+//  Each side is refit in the source image instead: profiles across the side at regular steps, the
+//  sub-pixel position of the strongest step from bright (page) to dark (outside) in each, and a line
+//  through those positions with outliers dropped - a finger, a shadow crossing the edge or a corner of
+//  something lying on the page gives a few profiles that find a different edge, and they must not pull
+//  the line.
+
+static float sourceLuma(const unsigned char* bytes, int width, int height, real x, real y)
+{
+  // bilinear, clamped to the image
+  x = std::max(real(0), std::min(real(width - 1), x - 0.5));
+  y = std::max(real(0), std::min(real(height - 1), y - 0.5));
+  int x0 = std::min(width - 2, int(x)), y0 = std::min(height - 2, int(y));
+  x0 = std::max(0, x0);  y0 = std::max(0, y0);
+  float fracX = float(x - x0), fracY = float(y - y0);
+  auto lumaAt = [&](int px, int py) {
+    const unsigned char* pixel = bytes + (size_t(std::min(height - 1, py))*width + std::min(width - 1, px))*4;
+    return float(pixel[0]*77 + pixel[1]*150 + pixel[2]*29)/256;
+  };
+  float top = lumaAt(x0, y0)*(1 - fracX) + lumaAt(x0 + 1, y0)*fracX;
+  float bottom = lumaAt(x0, y0 + 1)*(1 - fracX) + lumaAt(x0 + 1, y0 + 1)*fracX;
+  return top*(1 - fracY) + bottom*fracY;
+}
+
+// a line as a point on it and a unit direction
+struct FittedLine { Point origin, direction; };
+
+// total least squares through points (by index, kept[ii] true)
+static FittedLine fitLine(const std::vector<Point>& points, const std::vector<bool>& kept)
+{
+  real sumX = 0, sumY = 0;
+  int count = 0;
+  for(size_t ii = 0; ii < points.size(); ++ii) {
+    if(kept[ii]) { sumX += points[ii].x;  sumY += points[ii].y;  ++count; }
+  }
+  Point mean(sumX/count, sumY/count);
+  real varX = 0, varY = 0, covXY = 0;
+  for(size_t ii = 0; ii < points.size(); ++ii) {
+    if(!kept[ii]) continue;
+    Point offset = points[ii] - mean;
+    varX += offset.x*offset.x;  varY += offset.y*offset.y;  covXY += offset.x*offset.y;
+  }
+  real axisAngle = 0.5*std::atan2(2*covXY, varX - varY);
+  return FittedLine{ mean, Point(std::cos(axisAngle), std::sin(axisAngle)) };
+}
+
+static bool refineSide(const unsigned char* bytes, int width, int height, Point sideStart, Point sideEnd,
+    real searchHalfWidth, FittedLine* refined)
+{
+  Point along = sideEnd - sideStart;
+  real length = along.dist();
+  if(length < 16)
+    return false;
+  Point tangent = along*(1/length);
+  // corners are TL, TR, BR, BL - clockwise on screen - so the page is to the right of each side's direction
+  Point inward(-tangent.y, tangent.x);
+  int nProfiles = std::max(12, std::min(96, int(length/8)));
+  int halfSteps = int(std::ceil(searchHalfWidth));
+  std::vector<float> profile(size_t(2*halfSteps + 1));
+  std::vector<Point> edgePoints;
+  for(int sample = 0; sample < nProfiles; ++sample) {
+    // stay off the corners, where the neighbouring side's edge is within the search window
+    real position = 0.08 + 0.84*(sample + 0.5)/nProfiles;
+    Point center = sideStart + along*position;
+    for(int step = -halfSteps; step <= halfSteps; ++step) {
+      // three parallel profiles averaged, against noise and JPEG blocking
+      float sum = 0;
+      for(int offset = -1; offset <= 1; ++offset) {
+        Point at = center + inward*real(step) + tangent*real(2*offset);
+        sum += sourceLuma(bytes, width, height, at.x, at.y);
+      }
+      profile[step + halfSteps] = sum/3;
+    }
+    // the strongest rise toward the inside (central difference) is the edge; a drop shadow outside the
+    //  page has the opposite polarity and so cannot win
+    int bestStep = 0;
+    float bestRise = 0;
+    for(int index = 2; index + 2 < int(profile.size()); ++index) {
+      float rise = profile[index + 1] - profile[index - 1];
+      if(rise > bestRise) { bestRise = rise;  bestStep = index; }
+    }
+    if(bestRise < 6 || bestStep == 0)
+      continue;
+    // sub-pixel peak of the rise from a parabola through it and its neighbours
+    float before = profile[bestStep] - profile[bestStep - 2];
+    float after = profile[bestStep + 2] - profile[bestStep];
+    float curvature = before - 2*bestRise + after;
+    float subPixel = curvature < 0 ? 0.5f*(before - after)/curvature : 0;
+    subPixel = std::max(-0.5f, std::min(0.5f, subPixel));
+    edgePoints.push_back(center + inward*real(bestStep - halfSteps + subPixel));
+  }
+  if(int(edgePoints.size()) < std::max(8, nProfiles/3))
+    return false;
+  // fit, drop the points far from the line (beyond 2.5 robust sigmas, at least 1 px), refit
+  std::vector<bool> kept(edgePoints.size(), true);
+  FittedLine line = fitLine(edgePoints, kept);
+  for(int pass = 0; pass < 3; ++pass) {
+    std::vector<real> residuals(edgePoints.size());
+    for(size_t ii = 0; ii < edgePoints.size(); ++ii)
+      residuals[ii] = std::abs(cross(line.direction, edgePoints[ii] - line.origin));
+    std::vector<real> sorted = residuals;
+    std::nth_element(sorted.begin(), sorted.begin() + sorted.size()/2, sorted.end());
+    real limit = std::max(real(1), 2.5*1.4826*sorted[sorted.size()/2]);
+    int nKept = 0;
+    for(size_t ii = 0; ii < edgePoints.size(); ++ii) {
+      kept[ii] = residuals[ii] <= limit;
+      nKept += kept[ii] ? 1 : 0;
+    }
+    if(nKept < std::max(8, nProfiles/3))
+      return false;
+    line = fitLine(edgePoints, kept);
+  }
+  *refined = line;
+  return true;
+}
+
+// refine all four sides of quad (source pixels) in place; a side that cannot be refit, or whose refit
+//  strays further than the working resolution could have been off, keeps its coarse line
+static void refineQuadFullResolution(const unsigned int* pixels, int width, int height, real workingScale,
+    Point quad[4])
+{
+  const unsigned char* bytes = (const unsigned char*)pixels;
+  real searchHalfWidth = std::max(real(4), 2.5*workingScale);
+  FittedLine sides[4];
+  for(int side = 0; side < 4; ++side) {
+    Point start = quad[side], end = quad[(side + 1) % 4];
+    sides[side] = FittedLine{ start, (end - start)*(1/(end - start).dist()) };
+    FittedLine refined;
+    if(!refineSide(bytes, width, height, start, end, searchHalfWidth, &refined))
+      continue;
+    // both ends of the coarse side must lie close to the refit line
+    real driftStart = std::abs(cross(refined.direction, start - refined.origin));
+    real driftEnd = std::abs(cross(refined.direction, end - refined.origin));
+    if(std::max(driftStart, driftEnd) <= 1.5*workingScale + 2)
+      sides[side] = refined;
+  }
+  Point corners[4];
+  for(int corner = 0; corner < 4; ++corner) {
+    // corner k joins side k-1 (ending at it) and side k (starting at it)
+    const FittedLine& incoming = sides[(corner + 3) % 4];
+    const FittedLine& outgoing = sides[corner];
+    corners[corner] = lineIntersection(incoming.origin, incoming.origin + incoming.direction,
+        outgoing.origin, outgoing.origin + outgoing.direction);
+    if(corners[corner].isNaN() || (corners[corner] - quad[corner]).dist() > 3*workingScale + 4)
+      return;  // something went wrong: keep the coarse quad
+  }
+  if(!isConvexQuad(corners))
+    return;
+  for(int corner = 0; corner < 4; ++corner) {
+    quad[corner].x = std::min(real(width), std::max(real(0), corners[corner].x));
+    quad[corner].y = std::min(real(height), std::max(real(0), corners[corner].y));
+  }
+}
+
 void defaultDocumentQuad(int width, int height, real insetFraction, Point quad[4])
 {
   real insetX = width*insetFraction, insetY = height*insetFraction;
@@ -598,5 +753,6 @@ bool detectDocumentQuad(const unsigned int* pixels, int width, int height, Point
     quad[ii].x = std::min(real(width), std::max(real(0), (found[ii].x + 0.5)*grey.scale));
     quad[ii].y = std::min(real(height), std::max(real(0), (found[ii].y + 0.5)*grey.scale));
   }
+  refineQuadFullResolution(pixels, width, height, grey.scale, quad);
   return true;
 }
