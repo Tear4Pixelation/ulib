@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include "homography.h"
 
 class ThreadPool;
@@ -31,3 +32,35 @@ void quadOutputSize(const Point quad[4], int maxdim, int* dstw, int* dsth);
 // true if the corners form a non-self-intersecting quad wound in the expected direction - the corner drag
 //  UI needs this to reject a drag that would turn the quad inside out
 bool isConvexQuad(const Point quad[4]);
+
+// --- curved sides, for a page that is not lying flat (a book page, paper on a bumpy surface)
+// Each side of the quad may bow in or out by one number, its "bend".  The curve lives in the *rectified*
+//  space - the unit square that unitToQuad(quad) maps onto the photo - as a quadratic Bezier from corner to
+//  corner whose middle is moved `bend` along the side's outward normal (unit-square units, + is outward, 0 is
+//  straight).  In the photo it is the homography of that parabola, so the curve keeps the photo's perspective.
+// Sides are numbered by their first corner: 0 top (TL-TR), 1 right (TR-BR), 2 bottom (BR-BL), 3 left (BL-TL).
+// The warp is a Coons patch of the four sides built in the rectified space and then mapped through the
+//  homography: rectified(u, v) = (u, v) + the blended side offsets, photo = H(rectified).  With every bend 0
+//  the offsets vanish and this is exactly the plain homography - a Coons patch built in the photo instead
+//  would be bilinear there, and lose the perspective of every straight page.
+static const real MAX_EDGE_BEND = real(0.3);  // beyond this, opposite sides can meet
+static const int EDGE_TOP = 0, EDGE_RIGHT = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 3;
+
+bool hasEdgeBends(const real bend[4]);
+// the rectified point for (u, v) in the unit square (exactly (u, v) when no side is bent)
+Point bentUnitPoint(const real bend[4], real u, real v);
+// where a side's middle handle is in the photo
+Point edgeHandlePoint(const Point quad[4], const real bend[4], int edge);
+// the bend that puts a side's handle nearest `point`: the handle moves on a straight line through the
+//  side's (perspective) middle, along its normal; clamped to +-MAX_EDGE_BEND
+real edgeBendForPoint(const Point quad[4], int edge, Point point);
+// the closed outline in the photo, starting and ending at TL, samplesPerEdge segments per side
+void bentQuadOutline(const Point quad[4], const real bend[4], int samplesPerEdge, std::vector<Point>* outline);
+// quadOutputSize measured along the curved sides (identical to it when no side is bent)
+void bentQuadOutputSize(const Point quad[4], const real bend[4], int maxdim, int* dstw, int* dsth);
+// flatten the region bounded by the four (possibly curved) sides onto the whole of dstPix; always takes the
+//  per-pixel path (warpQuadRGBA is faster for straight sides and gives the same pixels, within rounding);
+//  supersample as warpPerspectiveRGBA
+void warpBentQuadRGBA(const unsigned int* srcPix, int srcw, int srch,
+    unsigned int* dstPix, int dstw, int dsth, const Point quad[4], const real bend[4],
+    int supersample = 0, ThreadPool* pool = NULL);
