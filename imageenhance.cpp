@@ -30,9 +30,9 @@ static const float MAX_INK_GAIN = 1.8f;     // ...but never by more than this, s
 static const int BINARIZE_CELLS = 140;      // cells along the long side for the local darkest ink
 static const float INK_FRACTION = 0.5f;     // ink is darker than this fraction of the darkest ink nearby...
 static const int HIGHLIGHTER_FRACTION = 300;  // marks wider than 2/300 of the long side are highlighter...
-static const int MAX_HIGHLIGHTER_DARKNESS = 120;  // ...if no darker than this
+static const int HIGHLIGHTER_FULL = 80;    // ...if no darker than this (highlighters: yellow ~30, pink ~60, blue ~80)...
+static const int HIGHLIGHTER_NONE = 100;   // ...and not at all from this darkness on (a red fill is ~100)
 static const float TEXT_SHARPEN = 1.0f;     // unsharp amount for color and greyscale
-static const float MONO_SHARPEN = 1.0f;     // unsharp amount before binarizing
 static const float MAX_INK_THRESHOLD = 85;  // ...or than this: a thin colored line beside black text is ink too
 static const float MIN_INK_DARKNESS = 20;   // nothing lighter is ever ink...
 static const float NOISE_SIGMAS = 4.5f;     // ...nor anything within this many paper noise sigmas of the paper...
@@ -516,12 +516,16 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
     return;
   unsigned char* bytes = (unsigned char*)pixels;
   size_t nPixels = size_t(width)*height;
-  // ink darkness from luma, lightly smoothed: jagged JPEG edges would otherwise come out ragged, and a
-  //  wider blur drops thin pencil
-  std::vector<unsigned char> darkness(nPixels), smoothed;
+  // ink darkness from luma, lightly smoothed (jagged JPEG edges would otherwise come out ragged; a wider
+  //  blur drops thin pencil) and sharpened in the same step: 2*narrow - wide is a light blur plus an unsharp
+  //  mask of amount 1.  Blur takes the peak darkness off thin strokes, and unsharpened they broke up when cut.
+  std::vector<unsigned char> darkness(nPixels), smoothed, wide;
   for(size_t ii = 0; ii < nPixels; ++ii)
     darkness[ii] = (unsigned char)(255 - lumaOf(bytes + ii*4));
   binomialBlur(darkness, smoothed, width, height, false);
+  binomialBlur(darkness, wide, width, height, true);
+  for(size_t ii = 0; ii < nPixels; ++ii)
+    smoothed[ii] = (unsigned char)std::max(0, std::min(255, 2*int(smoothed[ii]) - int(wide[ii])));
   // Highlighter is not ink.  It is as dark as pencil in luma, so darkness alone cannot tell them apart
   //  (highlighted text came out in black boxes), and judging by color loses red ink, which is as bright
   //  as paper in its red channel.  Width does tell them apart: a highlighter stroke is several times wider
@@ -534,7 +538,12 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
     slidingExtreme(wideMarks, width, height, radius, false);
     slidingExtreme(wideMarks, width, height, radius, true);
     for(size_t ii = 0; ii < nPixels; ++ii) {
-      int highlighter = std::min(int(wideMarks[ii]), MAX_HIGHLIGHTER_DARKNESS);
+      // a light wide mark is taken out whole; a darker one (a filled box, a colored heading bar) is kept
+      //  whole, with a ramp between so that neither edge of the range makes a visible step.  (Capping the
+      //  subtraction instead left a red box with its text at a fraction of its darkness, broken up.)
+      int wide = wideMarks[ii];
+      int highlighter = wide <= HIGHLIGHTER_FULL ? wide
+          : (wide >= HIGHLIGHTER_NONE ? 0 : wide*(HIGHLIGHTER_NONE - wide)/(HIGHLIGHTER_NONE - HIGHLIGHTER_FULL));
       smoothed[ii] = (unsigned char)std::max(0, smoothed[ii] - highlighter);
     }
   }
@@ -651,10 +660,7 @@ void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter fil
     whitenPaper(pixels, width, height);
     break;
   case SCAN_MONO:
-    // flattened in color, not luma: the binarization needs color to tell highlighter from ink
-    flattenIllumination(pixels, width, height, false);
-    // sharpened first: blur takes the peak darkness off thin strokes, and they break up when cut
-    sharpenLuma(pixels, width, height, MONO_SHARPEN);
+    flattenIllumination(pixels, width, height, true);
     binarizeDocument(pixels, width, height);
     break;
   }
