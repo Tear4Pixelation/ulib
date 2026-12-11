@@ -30,12 +30,15 @@ static const float MAX_INK_GAIN = 1.8f;     // ...but never by more than this, s
 static const int BINARIZE_CELLS = 140;      // cells along the long side for the local darkest ink
 static const float INK_FRACTION = 0.5f;     // ink is darker than this fraction of the darkest ink nearby...
 static const int HIGHLIGHTER_FRACTION = 300;  // marks wider than 2/300 of the long side are highlighter...
-static const int HIGHLIGHTER_FULL = 80;    // ...if no darker than this (highlighters: yellow ~30, pink ~60, blue ~80)...
+static const int EDGE_GROW = 2;             // px the highlighter mask grows past the opening, over the sharpening ridge
+static const float HIGHLIGHTER_OVERSHOOT = 1.3f;  // and is subtracted this many times, for the ridge's overshoot
+static const int WEAK_REACH = 4;           // px around found ink where only the full threshold counts (a stroke's soft edge)
+static const int HIGHLIGHTER_FULL = 80;   // ...if no darker than this (highlighters: yellow ~30, pink ~60, blue ~80)...
 static const int HIGHLIGHTER_NONE = 100;   // ...and not at all from this darkness on (a red fill is ~100)
 static const float TEXT_SHARPEN = 1.0f;     // unsharp amount for color and greyscale
 static const float MAX_INK_THRESHOLD = 85;  // ...or than this: a thin colored line beside black text is ink too
-static const float MIN_INK_DARKNESS = 20;   // nothing lighter is ever ink...
-static const float NOISE_SIGMAS = 4.5f;     // ...nor anything within this many paper noise sigmas of the paper...
+static const float MIN_INK_DARKNESS = 12;   // nothing lighter is ever ink...
+static const float NOISE_SIGMAS = 3.0f;     // ...nor anything within this many paper noise sigmas of the paper...
 static const float MAX_INK_FLOOR = 60;      // ...though that floor never rises above this
 static const int PAPER_DARKNESS = 32;       // darker than this is not paper, for the noise measurement
 
@@ -537,6 +540,11 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
     std::vector<unsigned char> wideMarks = smoothed;
     slidingExtreme(wideMarks, width, height, radius, false);
     slidingExtreme(wideMarks, width, height, radius, true);
+    // The opening drops the thin ridge the sharpening leaves along a highlighter's edge (it overshoots the
+    //  band's level by ~25%).  Under the old noise floor that never showed; the low floor needed for light
+    //  pencil turns it into an outline of ink round every highlighted line.  So the mask grows over the ridge
+    //  and is taken HIGHLIGHTER_OVERSHOOT times over (only the light-mark ramp below is affected).
+    slidingExtreme(wideMarks, width, height, EDGE_GROW, true);
     for(size_t ii = 0; ii < nPixels; ++ii) {
       // a light wide mark is taken out whole; a darker one (a filled box, a colored heading bar) is kept
       //  whole, with a ramp between so that neither edge of the range makes a visible step.  (Capping the
@@ -544,7 +552,7 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
       int wide = wideMarks[ii];
       int highlighter = wide <= HIGHLIGHTER_FULL ? wide
           : (wide >= HIGHLIGHTER_NONE ? 0 : wide*(HIGHLIGHTER_NONE - wide)/(HIGHLIGHTER_NONE - HIGHLIGHTER_FULL));
-      smoothed[ii] = (unsigned char)std::max(0, smoothed[ii] - highlighter);
+      smoothed[ii] = (unsigned char)std::max(0, int(smoothed[ii]) - int(highlighter*HIGHLIGHTER_OVERSHOOT));
     }
   }
   // threshold at half the darkest ink nearby: a stroke is cut at its half-contrast edge whatever its
@@ -611,14 +619,29 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
   for(size_t cell = 0; cell < nCells; ++cell)
     darkest[cell] = std::max(floorLevel[cell], std::min(MAX_INK_THRESHOLD, INK_FRACTION*darkest[cell]));  // now the threshold
   GridInterpolator interpolator(darkest, gridWidth, gridHeight, cellSize, 1, width);
-  std::vector<float> rowThreshold(width);
-  std::vector<unsigned char> ink(nPixels);
+  GridInterpolator floorInterpolator(floorLevel, gridWidth, gridHeight, cellSize, 1, width);
+  std::vector<float> rowThreshold(width), rowFloor(width);
+  std::vector<unsigned char> ink(nPixels), weakInk(nPixels);
   for(int y = 0; y < height; ++y) {
     interpolator.row(y, rowThreshold.data());
+    floorInterpolator.row(y, rowFloor.data());
     const unsigned char* row = &smoothed[size_t(y)*width];
     unsigned char* inkRow = &ink[size_t(y)*width];
-    for(int x = 0; x < width; ++x)
+    unsigned char* weakRow = &weakInk[size_t(y)*width];
+    for(int x = 0; x < width; ++x) {
       inkRow[x] = row[x] > rowThreshold[x] ? 1 : 0;
+      weakRow[x] = row[x] > rowFloor[x] ? 1 : 0;
+    }
+  }
+  // Light pencil beside dark ink (a pen line, black print) is cut at the dark ink's threshold and lost.  The
+  //  threshold cannot simply drop there: it is what keeps a pen stroke at its true width.  Instead, anything
+  //  above the noise floor that is not part of the soft edge of a stroke already found (within WEAK_REACH px
+  //  of it) is ink too, so only pencil clear of the pen's blur survives, not the blur itself.
+  {
+    std::vector<unsigned char> halo = ink;
+    slidingExtreme(halo, width, height, WEAK_REACH, true);
+    for(size_t ii = 0; ii < nPixels; ++ii)
+      ink[ii] = (ink[ii] || (weakInk[ii] && !halo[ii])) ? 1 : 0;
   }
   // despeckle: a lone ink pixel with no ink around it is noise
   for(int y = 0; y < height; ++y) {
