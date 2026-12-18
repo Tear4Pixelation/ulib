@@ -22,9 +22,20 @@ enum ScanFilter {
   SCAN_MONO           // black ink on white - tiny as PNG, which keeps .svgz small
 };
 
+// The paper's color as the user picked it on the photo (the scan dialog's pipette), or none for automatic.
+//  Only its tint is used, never its brightness: the lighting changes across the page, the tint does not.
+//  With it, the paper's tint is known rather than taken as the most common bright color (which is the
+//  content's on a page mostly covered by a picture or colored paper), and any large area of another tint
+//  is content, kept in its own color, rather than paper to be bleached white.
+struct PaperColor {
+  bool picked = false;
+  float rgb[3] = {255, 255, 255};
+};
+
 // everything below works in place
 
-void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter filter);
+void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter filter,
+    const PaperColor& paperColor = PaperColor());
 
 // building blocks, exposed separately so they can be tested and retuned independently
 
@@ -35,11 +46,17 @@ struct PaperBackground {
   int cellSize = 1;             // pixels per grid cell
   std::vector<float> rgb;       // 3 floats per cell, 0-255
 };
-void estimatePaperBackground(const unsigned int* pixels, int width, int height, PaperBackground& background);
+void estimatePaperBackground(const unsigned int* pixels, int width, int height, PaperBackground& background,
+    const PaperColor& paperColor = PaperColor());
 
 // divide by the paper background: lumaOnly gives greyscale (and so needs no white balance); otherwise each
 //  channel is divided by its own paper level, which also white balances a warm lamp or blue window light
-void flattenIllumination(unsigned int* pixels, int width, int height, bool lumaOnly);
+void flattenIllumination(unsigned int* pixels, int width, int height, bool lumaOnly,
+    const PaperColor& paperColor = PaperColor());
+
+// the paper color around (x, y) in a photo: each channel's median over a small square, so a stroke of ink
+//  under the finger does not decide it.  Returns picked = false off the photo.
+PaperColor samplePaperColor(const unsigned int* pixels, int width, int height, int x, int y, int radius);
 // unsharp mask on luma only (no color fringes); amount 0.6 is a mild text sharpen
 void sharpenLuma(unsigned int* pixels, int width, int height, float amount);
 // for a flattened page: paper noise and texture go to pure white through a soft knee, and faint ink is

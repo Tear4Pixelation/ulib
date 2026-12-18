@@ -17,6 +17,10 @@ static const int SMALL_CLOSING_RADIUS = 4;  // the first, text-removing step of 
 static const int ENVELOPE_FRACTION = 4;     // look this fraction of the long side away for lit paper when
                                             //  judging a dark area (a printed photo can be half the page)
 static const float DARK_FRACTION = 0.4f;    // darker than this times the lit paper around it is not paper
+static const float TINTED_DARK_FRACTION = 0.8f;  // with a picked paper color: an area of another tint is content
+                                            //  when darker than this times the paper just across its border
+static const int TINT_BORDER_STEP = 3;      // cells across a tint border compared (past the opening's soft edge)
+static const int TINT_GAP_RADIUS = 2;       // untinted gaps this narrow inside tinted areas are mixtures, not paper
 static const int SMOOTH_RADIUS = 2;         // box blur, twice, after the closing
 static const int CHROMA_RADIUS = 16;        // the paper's color (lamp cast) changes slowly
 static const float PAPER_CHROMA_TOLERANCE = 0.12f;  // channel ratio this far from the page's typical paper
@@ -157,6 +161,68 @@ static void weightedBlurGrid(std::vector<float>& values, const std::vector<float
     values[ii] = weightSum[ii] > 1e-3f ? weighted[ii]/weightSum[ii] : fallback;
 }
 
+// Fills the cells without weight from those with it, however far away (push-pull): the weighted cells are
+//  summed down a pyramid of halvings until every cell of a level has some weight, and each finer level then
+//  takes its own average where it has weight and the coarser level's, bilinearly upsampled, where it has
+//  none.  Unlike weightedBlurGrid it has no reach to fall off: a large area far from any weight gets a smooth
+//  extension of the nearest weighted values, not a constant past a hard edge.  Weighted cells keep their value.
+static void pushPullFill(std::vector<float>& values, const std::vector<float>& weights, int gridWidth,
+    int gridHeight, float fallback)
+{
+  struct Level { int width, height; std::vector<float> sum, weight; };
+  std::vector<Level> levels(1);
+  levels[0].width = gridWidth;
+  levels[0].height = gridHeight;
+  levels[0].weight = weights;
+  levels[0].sum.resize(values.size());
+  for(size_t ii = 0; ii < values.size(); ++ii)
+    levels[0].sum[ii] = values[ii]*weights[ii];
+  while(levels.back().width > 1 || levels.back().height > 1) {
+    Level coarse;
+    const Level& fine = levels.back();
+    coarse.width = (fine.width + 1)/2;
+    coarse.height = (fine.height + 1)/2;
+    coarse.sum.assign(size_t(coarse.width)*coarse.height, 0.0f);
+    coarse.weight.assign(coarse.sum.size(), 0.0f);
+    for(int y = 0; y < fine.height; ++y) {
+      for(int x = 0; x < fine.width; ++x) {
+        size_t from = size_t(y)*fine.width + x, to = size_t(y/2)*coarse.width + x/2;
+        coarse.sum[to] += fine.sum[from];
+        coarse.weight[to] += fine.weight[from];
+      }
+    }
+    levels.push_back(std::move(coarse));
+  }
+  // pull: the coarsest level is one cell, the weighted mean of everything
+  std::vector<float> filled(1, levels.back().weight[0] > 1e-3f ? levels.back().sum[0]/levels.back().weight[0] : fallback);
+  for(int level = int(levels.size()) - 2; level >= 0; --level) {
+    const Level& fine = levels[level];
+    const Level& coarse = levels[level + 1];
+    std::vector<float> finer(size_t(fine.width)*fine.height);
+    for(int y = 0; y < fine.height; ++y) {
+      // the fine cell's center in coarse cells, clamped for the bilinear lookup
+      float coarseY = std::max(0.0f, std::min(float(coarse.height - 1), (y + 0.5f)/2 - 0.5f));
+      int top = int(coarseY), bottom = std::min(coarse.height - 1, top + 1);
+      float fracY = coarseY - top;
+      for(int x = 0; x < fine.width; ++x) {
+        float coarseX = std::max(0.0f, std::min(float(coarse.width - 1), (x + 0.5f)/2 - 0.5f));
+        int left = int(coarseX), right = std::min(coarse.width - 1, left + 1);
+        float fracX = coarseX - left;
+        float upper = filled[size_t(top)*coarse.width + left]*(1 - fracX) + filled[size_t(top)*coarse.width + right]*fracX;
+        float lower = filled[size_t(bottom)*coarse.width + left]*(1 - fracX) + filled[size_t(bottom)*coarse.width + right]*fracX;
+        float upsampled = upper*(1 - fracY) + lower*fracY;
+        size_t cell = size_t(y)*fine.width + x;
+        // confidence: a whole weighted cell's worth of weight in this block is enough to trust its own mean
+        float confidence = std::min(1.0f, fine.weight[cell]);
+        float own = fine.weight[cell] > 1e-3f ? fine.sum[cell]/fine.weight[cell] : upsampled;
+        finer[cell] = confidence*own + (1 - confidence)*upsampled;
+      }
+    }
+    filled.swap(finer);
+  }
+  values.swap(filled);
+}
+
 // Bilinear interpolation of a coarse grid (channels values per cell, cell centers at (cell + 0.5)*cellSize)
 //  back to full size, one image row at a time.  The horizontal indices and weights are the same for every
 //  row, so they are worked out once.
@@ -199,7 +265,8 @@ struct GridInterpolator {
   }
 };
 
-void estimatePaperBackground(const unsigned int* pixels, int width, int height, PaperBackground& background)
+void estimatePaperBackground(const unsigned int* pixels, int width, int height, PaperBackground& background,
+    const PaperColor& paperColor)
 {
   int cellSize = std::max(1, (std::max(width, height) + GRID_CELLS - 1)/GRID_CELLS);
   int gridWidth = (width + cellSize - 1)/cellSize, gridHeight = (height + cellSize - 1)/cellSize;
@@ -233,6 +300,35 @@ void estimatePaperBackground(const unsigned int* pixels, int width, int height, 
       mean[channel] /= std::max(1, counts[cell]);
     float maxChannel = std::max(mean[0], std::max(mean[1], mean[2]));
     brightness[cell] = maxChannel;
+  }
+  // 2b. with a picked paper color: cells of another tint are content (a picture, a colored block, a
+  //  section of colored paper), however bright.  Only large areas count - an opening (min, then max)
+  //  takes out anything narrower than the small closing's window, so a stroke of blue ink or a highlighted
+  //  word stays with the paper and is handled as ink, as without a pick.  (Ink close enough to be joined by
+  //  the gap closing below becomes an area of its own: as bright as the paper once its ink is closed away,
+  //  it is judged colored paper in 3b, which changes nothing but where its tint is read.)
+  std::vector<float> otherTint;
+  float pickedRatio[3] = {1, 1, 1};
+  if(paperColor.picked) {
+    float pickedMax = std::max(1.0f, std::max(paperColor.rgb[0], std::max(paperColor.rgb[1], paperColor.rgb[2])));
+    for(int channel = 0; channel < 3; ++channel)
+      pickedRatio[channel] = paperColor.rgb[channel]/pickedMax;
+    otherTint.assign(nCells, 0.0f);
+    for(size_t cell = 0; cell < nCells; ++cell) {
+      if(brightness[cell] <= 16)
+        continue;  // too dark to have a tint; the brightness test below decides these
+      for(int channel = 0; channel < 3; ++channel) {
+        if(std::abs(means[cell*3 + channel]/brightness[cell] - pickedRatio[channel]) >= PAPER_CHROMA_TOLERANCE)
+          otherTint[cell] = 1.0f;
+      }
+    }
+    // first a closing (max, then min) for the opposite mistake: where two tints meet (a yellow note on pink
+    //  paper) a cell that mixes them can land on the paper's tint.  Taken for paper, its tint spread into the
+    //  paper estimate around it, and the pink beside the note came out white
+    slidingExtreme(otherTint, gridWidth, gridHeight, TINT_GAP_RADIUS, true);
+    slidingExtreme(otherTint, gridWidth, gridHeight, TINT_GAP_RADIUS, false);
+    slidingExtreme(otherTint, gridWidth, gridHeight, SMALL_CLOSING_RADIUS, false);
+    slidingExtreme(otherTint, gridWidth, gridHeight, SMALL_CLOSING_RADIUS, true);
   }
   // 3. closing (max, then min): ink is narrower than the window, so it disappears; a shadow is wider, so
   //  it stays - and keeps its edge where it was, which no blur does
@@ -277,6 +373,61 @@ void estimatePaperBackground(const unsigned int* pixels, int width, int height, 
         paper[size_t(y)*gridWidth + x] = padded[size_t(y + pad)*paddedWidth + x + pad];
     }
   }
+  // 3b. with a picked paper color, each connected area of another tint is either content (a picture: darker
+  //  than the paper right across its border) or colored paper (as bright as the paper beside it).  Colored
+  //  paper's brightest channel follows the light as white paper's does - only its tint differs, and step 6
+  //  takes the tint from the pick - and it is often most of the page, where a fill could only guess the light.
+  //  A picture would be brightened to paper as if it were in shadow, so it is filled from the paper around it.
+  //  Decided at the border, not against paper further away: light changes smoothly, so across a border it is
+  //  the same on both sides, while a lamp's falloff over the page can be as large as a picture's darkness.
+  std::vector<char> tintedContent;
+  if(!otherTint.empty()) {
+    tintedContent.assign(nCells, 0);
+    std::vector<int> area(nCells, -1);
+    std::vector<size_t> members, pending;
+    std::vector<float> borderRatios;
+    const int stepX[4] = {1, -1, 0, 0}, stepY[4] = {0, 0, 1, -1};
+    int areaCount = 0;
+    for(size_t start = 0; start < nCells; ++start) {
+      if(otherTint[start] == 0 || area[start] >= 0)
+        continue;
+      members.clear();
+      borderRatios.clear();
+      pending.assign(1, start);
+      area[start] = areaCount;
+      while(!pending.empty()) {
+        size_t cell = pending.back();
+        pending.pop_back();
+        members.push_back(cell);
+        int x = int(cell % gridWidth), y = int(cell / gridWidth);
+        for(int dir = 0; dir < 4; ++dir) {
+          int nextX = x + stepX[dir], nextY = y + stepY[dir];
+          if(nextX >= 0 && nextY >= 0 && nextX < gridWidth && nextY < gridHeight) {
+            size_t next = size_t(nextY)*gridWidth + nextX;
+            if(otherTint[next] > 0 && area[next] < 0) {
+              area[next] = areaCount;
+              pending.push_back(next);
+            }
+          }
+          int acrossX = x + TINT_BORDER_STEP*stepX[dir], acrossY = y + TINT_BORDER_STEP*stepY[dir];
+          if(acrossX >= 0 && acrossY >= 0 && acrossX < gridWidth && acrossY < gridHeight) {
+            size_t across = size_t(acrossY)*gridWidth + acrossX;
+            if(otherTint[across] == 0 && paper[across] > 16)
+              borderRatios.push_back(paper[cell]/paper[across]);
+          }
+        }
+      }
+      // no plain paper beside it (it fills the photo): nothing to fill it from, so it shows the light
+      bool content = false;
+      if(!borderRatios.empty()) {
+        std::nth_element(borderRatios.begin(), borderRatios.begin() + borderRatios.size()/2, borderRatios.end());
+        content = borderRatios[borderRatios.size()/2] < TINTED_DARK_FRACTION;
+      }
+      for(size_t cell : members)
+        tintedContent[cell] = content;
+      ++areaCount;
+    }
+  }
   // 4. anything much darker than the lit paper around it (a printed photo, a filled box, a strip of desk
   //  at the edge) is not paper at all: fill it in from the paper around it, so it keeps its own darkness
   // The envelope (lit paper nearby) is a max over a quarter of the page, taken on a 4x coarser grid
@@ -299,14 +450,21 @@ void estimatePaperBackground(const unsigned int* pixels, int width, int height, 
     for(int x = 0; x < gridWidth; ++x) {
       size_t cell = size_t(y)*gridWidth + x;
       float litPaper = envelope[size_t(y/pool)*poolWidth + x/pool];
-      isPaper[cell] = litPaper > 16 && paper[cell] >= DARK_FRACTION*litPaper ? 1.0f : 0.0f;
+      bool content = !tintedContent.empty() && tintedContent[cell];
+      isPaper[cell] = !content && litPaper > 16 && paper[cell] >= DARK_FRACTION*litPaper ? 1.0f : 0.0f;
       if(isPaper[cell] > 0) { paperSum += paper[cell];  ++nPaper; }
     }
   }
   float globalPaper = nPaper ? float(paperSum/nPaper) : 255.0f;
   if(nPaper < nCells) {
     std::vector<float> filled = paper;
-    weightedBlurGrid(filled, isPaper, gridWidth, gridHeight, envelopeRadius, globalPaper);
+    // with a pick, content can cover most of the page (colored paper, a full page photo), far beyond the
+    //  automatic fill's reach, so the fill must reach the nearest paper from anywhere (pushPullFill).
+    //  Automatic keeps the windowed fill it was tuned with
+    if(paperColor.picked)
+      pushPullFill(filled, isPaper, gridWidth, gridHeight, globalPaper);
+    else
+      weightedBlurGrid(filled, isPaper, gridWidth, gridHeight, envelopeRadius, globalPaper);
     for(size_t cell = 0; cell < nCells; ++cell) {
       if(isPaper[cell] == 0)
         paper[cell] = filled[cell];
@@ -332,14 +490,16 @@ void estimatePaperBackground(const unsigned int* pixels, int width, int height, 
       if(isBright[cell])
         brightRatios.push_back(ratios[channel][cell]);
     }
-    if(!brightRatios.empty()) {
+    if(paperColor.picked)
+      typicalRatio[channel] = pickedRatio[channel];  // known, rather than the majority's
+    else if(!brightRatios.empty()) {
       std::nth_element(brightRatios.begin(), brightRatios.begin() + brightRatios.size()/2, brightRatios.end());
       typicalRatio[channel] = brightRatios[brightRatios.size()/2];
     }
   }
   std::vector<float> paperWeight(nCells);
   for(size_t cell = 0; cell < nCells; ++cell) {
-    bool plain = isBright[cell];
+    bool plain = isBright[cell] && (otherTint.empty() || otherTint[cell] == 0);
     for(int channel = 0; channel < 3 && plain; ++channel)
       plain = std::abs(ratios[channel][cell] - typicalRatio[channel]) < PAPER_CHROMA_TOLERANCE;
     paperWeight[cell] = plain ? 1.0f : 0.0f;
@@ -352,12 +512,34 @@ void estimatePaperBackground(const unsigned int* pixels, int width, int height, 
   }
 }
 
-void flattenIllumination(unsigned int* pixels, int width, int height, bool lumaOnly)
+PaperColor samplePaperColor(const unsigned int* pixels, int width, int height, int x, int y, int radius)
+{
+  PaperColor sample;
+  if(!pixels || x < 0 || y < 0 || x >= width || y >= height)
+    return sample;
+  const unsigned char* bytes = (const unsigned char*)pixels;
+  std::vector<unsigned char> values[3];
+  for(int sampleY = std::max(0, y - radius); sampleY <= std::min(height - 1, y + radius); ++sampleY) {
+    for(int sampleX = std::max(0, x - radius); sampleX <= std::min(width - 1, x + radius); ++sampleX) {
+      const unsigned char* pixel = bytes + (size_t(sampleY)*width + sampleX)*4;
+      for(int channel = 0; channel < 3; ++channel)
+        values[channel].push_back(pixel[channel]);
+    }
+  }
+  for(int channel = 0; channel < 3; ++channel) {
+    std::nth_element(values[channel].begin(), values[channel].begin() + values[channel].size()/2, values[channel].end());
+    sample.rgb[channel] = values[channel][values[channel].size()/2];
+  }
+  sample.picked = true;
+  return sample;
+}
+
+void flattenIllumination(unsigned int* pixels, int width, int height, bool lumaOnly, const PaperColor& paperColor)
 {
   if(!pixels || width <= 0 || height <= 0)
     return;
   PaperBackground background;
-  estimatePaperBackground(pixels, width, height, background);
+  estimatePaperBackground(pixels, width, height, background, paperColor);
   // the gain (255 / paper) is interpolated rather than the paper level, so the per pixel work is a multiply.
   //  Where the paper is near black there is no illumination to divide out, and doing it anyway would
   //  amplify sensor noise into a blown-out mess, hence the floor of 8.
@@ -665,7 +847,7 @@ void binarizeDocument(unsigned int* pixels, int width, int height)
   }
 }
 
-void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter filter)
+void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter filter, const PaperColor& paperColor)
 {
   if(!pixels || width <= 0 || height <= 0)
     return;
@@ -673,17 +855,17 @@ void enhanceDocument(unsigned int* pixels, int width, int height, ScanFilter fil
   case SCAN_ORIGINAL:
     break;
   case SCAN_COLOR:
-    flattenIllumination(pixels, width, height, false);
+    flattenIllumination(pixels, width, height, false, paperColor);
     sharpenLuma(pixels, width, height, TEXT_SHARPEN);
     whitenPaper(pixels, width, height);
     break;
   case SCAN_GREYSCALE:
-    flattenIllumination(pixels, width, height, true);
+    flattenIllumination(pixels, width, height, true, paperColor);
     sharpenLuma(pixels, width, height, TEXT_SHARPEN);
     whitenPaper(pixels, width, height);
     break;
   case SCAN_MONO:
-    flattenIllumination(pixels, width, height, true);
+    flattenIllumination(pixels, width, height, true, paperColor);
     binarizeDocument(pixels, width, height);
     break;
   }
