@@ -187,9 +187,10 @@ bool isConvexQuad(const Point quad[4])
 
 // --- curved sides
 
-// each side's outward normal in the unit square, and its middle
+// each side's outward normal in the unit square, its middle, and the unit axis its shift runs along
 static const Point EDGE_NORMALS[4] = { Point(0, -1), Point(1, 0), Point(0, 1), Point(-1, 0) };
 static const Point EDGE_MIDDLES[4] = { Point(real(0.5), 0), Point(1, real(0.5)), Point(real(0.5), 1), Point(0, real(0.5)) };
+static const Point EDGE_AXES[4] = { Point(1, 0), Point(0, 1), Point(1, 0), Point(0, 1) };
 static const real NO_BENDS[4] = {0, 0, 0, 0};
 
 bool hasEdgeBends(const real bend[4])
@@ -197,53 +198,64 @@ bool hasEdgeBends(const real bend[4])
   return bend && (bend[0] != 0 || bend[1] != 0 || bend[2] != 0 || bend[3] != 0);
 }
 
-// Coons patch of the four sides, each its chord plus the parabola 4t(1-t)*bend along its normal: the corners
-//  stay put, so of the patch formula only each side's offset, blended toward the opposite side, remains
-Point bentUnitPoint(const real bend[4], real u, real v)
+real edgeBow(real t, real shift)
 {
-  real acrossU = 4*u*(1 - u), acrossV = 4*v*(1 - v);
-  return Point(u + acrossV*(u*bend[EDGE_RIGHT] - (1 - u)*bend[EDGE_LEFT]),
-      v + acrossU*(v*bend[EDGE_BOTTOM] - (1 - v)*bend[EDGE_TOP]));
+  real peak = real(0.5) + shift;
+  real fromPeak = t < peak ? (t - peak)/peak : (t - peak)/(1 - peak);
+  return 1 - fromPeak*fromPeak;
 }
 
-Point edgeHandlePoint(const Point quad[4], const real bend[4], int edge)
+// Coons patch of the four sides, each its chord plus bend*edgeBow along its normal: the corners stay put, so
+//  of the patch formula only each side's offset, blended toward the opposite side, remains
+Point bentUnitPoint(const real bend[4], const real shift[4], real u, real v)
 {
-  Point unitHandle = EDGE_MIDDLES[edge] + EDGE_NORMALS[edge]*(bend ? bend[edge] : 0);
+  const real* shifts = shift ? shift : NO_BENDS;
+  return Point(u + u*bend[EDGE_RIGHT]*edgeBow(v, shifts[EDGE_RIGHT])
+          - (1 - u)*bend[EDGE_LEFT]*edgeBow(v, shifts[EDGE_LEFT]),
+      v + v*bend[EDGE_BOTTOM]*edgeBow(u, shifts[EDGE_BOTTOM])
+          - (1 - v)*bend[EDGE_TOP]*edgeBow(u, shifts[EDGE_TOP]));
+}
+
+Point edgeHandlePoint(const Point quad[4], const real bend[4], const real shift[4], int edge)
+{
+  Point unitHandle = EDGE_MIDDLES[edge] + EDGE_AXES[edge]*(shift ? shift[edge] : 0)
+      + EDGE_NORMALS[edge]*(bend ? bend[edge] : 0);
   return Transform3D::unitToQuad(quad).map(unitHandle);
 }
 
-real edgeBendForPoint(const Point quad[4], int edge, Point point)
+bool edgeHandleForPoint(const Point quad[4], int edge, Point point, real* bend, real* shift)
 {
   if(edge < 0 || edge > 3)
-    return 0;
+    return false;
   Transform3D unitToPhoto = Transform3D::unitToQuad(quad);
-  // a line in the unit square is a line in the photo: project there, so the handle stays under the pointer
-  Point lineStart = unitToPhoto.map(EDGE_MIDDLES[edge]);
-  Point lineAlong = unitToPhoto.map(EDGE_MIDDLES[edge] + EDGE_NORMALS[edge]*real(0.25)) - lineStart;
-  real lengthSq = dot(lineAlong, lineAlong);
-  if(!(lengthSq > 0))
-    return 0;
-  real along = dot(point - lineStart, lineAlong)/lengthSq;
-  Point unitPoint = unitToPhoto.inverse().map(lineStart + lineAlong*along);
-  real bend = dot(unitPoint - EDGE_MIDDLES[edge], EDGE_NORMALS[edge]);
-  // past the horizon the inverse flips sides; the projection's own sign is the one the user meant
-  if(!std::isfinite(bend) || (along != 0 && (bend > 0) != (along > 0)))
-    bend = along > 0 ? MAX_EDGE_BEND : -MAX_EDGE_BEND;
-  return std::min(MAX_EDGE_BEND, std::max(-MAX_EDGE_BEND, bend));
+  if(!unitToPhoto.isValid())
+    return false;
+  Point unitPoint = unitToPhoto.inverse().map(point);
+  // past the horizon the inverse lands on the far side of the plane: w changes sign from the page's own
+  const real* mat = unitToPhoto.asArray();
+  real pageW = mat[2]*real(0.5) + mat[5]*real(0.5) + mat[8];
+  real pointW = mat[2]*unitPoint.x + mat[5]*unitPoint.y + mat[8];
+  if(!std::isfinite(unitPoint.x) || !std::isfinite(unitPoint.y) || (pageW > 0) != (pointW > 0))
+    return false;
+  Point offset = unitPoint - EDGE_MIDDLES[edge];
+  *bend = std::min(MAX_EDGE_BEND, std::max(-MAX_EDGE_BEND, dot(offset, EDGE_NORMALS[edge])));
+  *shift = std::min(MAX_EDGE_SHIFT, std::max(-MAX_EDGE_SHIFT, dot(offset, EDGE_AXES[edge])));
+  return true;
 }
 
 // a side's point at t in [0, 1], walking the outline clockwise
-static Point bentEdgeUnitPoint(const real bend[4], int edge, real t)
+static Point bentEdgeUnitPoint(const real bend[4], const real shift[4], int edge, real t)
 {
   switch(edge) {
-  case EDGE_TOP: return bentUnitPoint(bend, t, 0);
-  case EDGE_RIGHT: return bentUnitPoint(bend, 1, t);
-  case EDGE_BOTTOM: return bentUnitPoint(bend, 1 - t, 1);
-  default: return bentUnitPoint(bend, 0, 1 - t);
+  case EDGE_TOP: return bentUnitPoint(bend, shift, t, 0);
+  case EDGE_RIGHT: return bentUnitPoint(bend, shift, 1, t);
+  case EDGE_BOTTOM: return bentUnitPoint(bend, shift, 1 - t, 1);
+  default: return bentUnitPoint(bend, shift, 0, 1 - t);
   }
 }
 
-void bentQuadOutline(const Point quad[4], const real bend[4], int samplesPerEdge, std::vector<Point>* outline)
+void bentQuadOutline(const Point quad[4], const real bend[4], const real shift[4], int samplesPerEdge,
+    std::vector<Point>* outline)
 {
   const real* bends = bend ? bend : NO_BENDS;
   Transform3D unitToPhoto = Transform3D::unitToQuad(quad);
@@ -251,25 +263,26 @@ void bentQuadOutline(const Point quad[4], const real bend[4], int samplesPerEdge
   for(int edge = 0; edge < 4; ++edge) {
     int segments = bends[edge] != 0 ? std::max(1, samplesPerEdge) : 1;
     for(int step = 0; step < segments; ++step)
-      outline->push_back(unitToPhoto.map(bentEdgeUnitPoint(bends, edge, real(step)/segments)));
+      outline->push_back(unitToPhoto.map(bentEdgeUnitPoint(bends, shift, edge, real(step)/segments)));
   }
   outline->push_back(outline->front());
 }
 
-static real bentEdgeLength(const Transform3D& unitToPhoto, const real bend[4], int edge)
+static real bentEdgeLength(const Transform3D& unitToPhoto, const real bend[4], const real shift[4], int edge)
 {
   const int SEGMENTS = 32;
   real length = 0;
-  Point previous = unitToPhoto.map(bentEdgeUnitPoint(bend, edge, 0));
+  Point previous = unitToPhoto.map(bentEdgeUnitPoint(bend, shift, edge, 0));
   for(int step = 1; step <= SEGMENTS; ++step) {
-    Point next = unitToPhoto.map(bentEdgeUnitPoint(bend, edge, real(step)/SEGMENTS));
+    Point next = unitToPhoto.map(bentEdgeUnitPoint(bend, shift, edge, real(step)/SEGMENTS));
     length += previous.dist(next);
     previous = next;
   }
   return length;
 }
 
-void bentQuadOutputSize(const Point quad[4], const real bend[4], int maxdim, int* dstw, int* dsth)
+void bentQuadOutputSize(const Point quad[4], const real bend[4], const real shift[4], int maxdim,
+    int* dstw, int* dsth)
 {
   if(!hasEdgeBends(bend)) {
     quadOutputSize(quad, maxdim, dstw, dsth);
@@ -277,8 +290,10 @@ void bentQuadOutputSize(const Point quad[4], const real bend[4], int maxdim, int
   }
   // the page's width is the length of its curved top and bottom, not of their chords
   Transform3D unitToPhoto = Transform3D::unitToQuad(quad);
-  real width = (bentEdgeLength(unitToPhoto, bend, EDGE_TOP) + bentEdgeLength(unitToPhoto, bend, EDGE_BOTTOM))/2;
-  real height = (bentEdgeLength(unitToPhoto, bend, EDGE_RIGHT) + bentEdgeLength(unitToPhoto, bend, EDGE_LEFT))/2;
+  real width = (bentEdgeLength(unitToPhoto, bend, shift, EDGE_TOP)
+      + bentEdgeLength(unitToPhoto, bend, shift, EDGE_BOTTOM))/2;
+  real height = (bentEdgeLength(unitToPhoto, bend, shift, EDGE_RIGHT)
+      + bentEdgeLength(unitToPhoto, bend, shift, EDGE_LEFT))/2;
   if(!(width > 0) || !(height > 0)) {
     *dstw = 0;
     *dsth = 0;
@@ -292,35 +307,37 @@ void bentQuadOutputSize(const Point quad[4], const real bend[4], int maxdim, int
 // as warpBand, but each sample goes destination -> unit square -> Coons patch -> homography; the patch is
 //  separable, so its u and v factors are worked out once per column and once per row
 static void warpBentBand(const unsigned char* srcBytes, int srcw, int srch, unsigned char* dstBytes, int dstw,
-    int dsth, const Transform3D& unitToPhoto, const real* bend, int firstRow, int lastRow, int nsub)
+    int dsth, const Transform3D& unitToPhoto, const real* bend, const real* shift, int firstRow, int lastRow,
+    int nsub)
 {
   const real invSub = real(1)/nsub;
   const int nsamples = nsub*nsub;
   const real* mat = unitToPhoto.asArray();
   std::vector<real> accum(size_t(dstw)*4);
-  // per sub-column: u, and the top/bottom offset factor 4u(1-u)
-  std::vector<real> columnU(size_t(dstw)*nsub), columnAcross(size_t(dstw)*nsub);
+  // per sub-column: u, and the top and bottom sides' offsets there (each bend*edgeBow)
+  std::vector<real> columnU(size_t(dstw)*nsub), columnTop(size_t(dstw)*nsub), columnBottom(size_t(dstw)*nsub);
   for(int x = 0; x < dstw; ++x) {
     for(int subX = 0; subX < nsub; ++subX) {
       real u = (x + (subX + real(0.5))*invSub)/dstw;
-      columnU[size_t(x)*nsub + subX] = u;
-      columnAcross[size_t(x)*nsub + subX] = 4*u*(1 - u);
+      size_t column = size_t(x)*nsub + subX;
+      columnU[column] = u;
+      columnTop[column] = bend[EDGE_TOP]*edgeBow(u, shift[EDGE_TOP]);
+      columnBottom[column] = bend[EDGE_BOTTOM]*edgeBow(u, shift[EDGE_BOTTOM]);
     }
   }
   for(int y = firstRow; y < lastRow; ++y) {
     std::fill(accum.begin(), accum.end(), real(0));
     for(int subY = 0; subY < nsub; ++subY) {
       real v = (y + (subY + real(0.5))*invSub)/dsth;
-      real acrossV = 4*v*(1 - v);
       // the v-dependent parts of bentUnitPoint
-      real leftOffset = -acrossV*bend[EDGE_LEFT], sideSpan = acrossV*(bend[EDGE_RIGHT] + bend[EDGE_LEFT]);
-      real topBottom = v*bend[EDGE_BOTTOM] - (1 - v)*bend[EDGE_TOP];
+      real leftOffset = -bend[EDGE_LEFT]*edgeBow(v, shift[EDGE_LEFT]);
+      real sideSpan = bend[EDGE_RIGHT]*edgeBow(v, shift[EDGE_RIGHT]) - leftOffset;
       for(int x = 0; x < dstw; ++x) {
         for(int subX = 0; subX < nsub; ++subX) {
           size_t column = size_t(x)*nsub + subX;
           real u = columnU[column];
           real rectX = u + leftOffset + u*sideSpan;
-          real rectY = v + columnAcross[column]*topBottom;
+          real rectY = v + v*columnBottom[column] - (1 - v)*columnTop[column];
           real denom = mat[2]*rectX + mat[5]*rectY + mat[8];
           if(denom == 0)
             continue;  // point at infinity - leave it transparent
@@ -335,12 +352,13 @@ static void warpBentBand(const unsigned char* srcBytes, int srcw, int srch, unsi
 }
 
 void warpBentQuadRGBA(const unsigned int* srcPix, int srcw, int srch,
-    unsigned int* dstPix, int dstw, int dsth, const Point quad[4], const real bend[4], int supersample,
-    ThreadPool* pool)
+    unsigned int* dstPix, int dstw, int dsth, const Point quad[4], const real bend[4], const real shift[4],
+    int supersample, ThreadPool* pool)
 {
   if(!dstPix || dstw <= 0 || dsth <= 0)
     return;
   const real* bends = bend ? bend : NO_BENDS;
+  const real* shifts = shift ? shift : NO_BENDS;
   Transform3D unitToPhoto = Transform3D::unitToQuad(quad);
   if(!srcPix || srcw <= 0 || srch <= 0 || !unitToPhoto.isValid()) {
     memset(dstPix, 0, size_t(dstw)*dsth*4);
@@ -355,7 +373,7 @@ void warpBentQuadRGBA(const unsigned int* srcPix, int srcw, int srch,
 
   const int MIN_THREADED_ROWS = 64;
   if(!pool || dsth < MIN_THREADED_ROWS) {
-    warpBentBand(srcBytes, srcw, srch, dstBytes, dstw, dsth, unitToPhoto, bends, 0, dsth, nsub);
+    warpBentBand(srcBytes, srcw, srch, dstBytes, dstw, dsth, unitToPhoto, bends, shifts, 0, dsth, nsub);
     return;
   }
   const int NUM_BANDS = 16;
@@ -364,7 +382,7 @@ void warpBentQuadRGBA(const unsigned int* srcPix, int srcw, int srch,
   for(int firstRow = 0; firstRow < dsth; firstRow += rowsPerBand) {
     int lastRow = std::min(firstRow + rowsPerBand, dsth);
     pending.push_back(pool->enqueue(warpBentBand, srcBytes, srcw, srch, dstBytes, dstw, dsth, unitToPhoto,
-        bends, firstRow, lastRow, nsub));
+        bends, shifts, firstRow, lastRow, nsub));
   }
   for(std::future<void>& task : pending)
     task.wait();

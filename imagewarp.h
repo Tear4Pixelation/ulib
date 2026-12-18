@@ -34,33 +34,43 @@ void quadOutputSize(const Point quad[4], int maxdim, int* dstw, int* dsth);
 bool isConvexQuad(const Point quad[4]);
 
 // --- curved sides, for a page that is not lying flat (a book page, paper on a bumpy surface)
-// Each side of the quad may bow in or out by one number, its "bend".  The curve lives in the *rectified*
-//  space - the unit square that unitToQuad(quad) maps onto the photo - as a quadratic Bezier from corner to
-//  corner whose middle is moved `bend` along the side's outward normal (unit-square units, + is outward, 0 is
-//  straight).  In the photo it is the homography of that parabola, so the curve keeps the photo's perspective.
+// Each side of the quad may bow in or out, set by its handle: "bend" is how far the handle is off the side
+//  along its outward normal (unit-square units, + is outward, 0 is straight) and "shift" where along the side
+//  it sits (0 the middle, +-MAX_EDGE_SHIFT toward the side's ends, along +u for top/bottom and +v for
+//  left/right).  The curve lives in the *rectified* space - the unit square that unitToQuad(quad) maps onto
+//  the photo - and only moves points along the side's normal: offset = bend * edgeBow(t, shift), two parabola
+//  halves meeting at the handle with zero slope (one parabola 4t(1-t) when shift is 0), so a shifted peak
+//  never slides content along the side.  In the photo it is the homography of that curve, so it keeps the
+//  photo's perspective.
 // Sides are numbered by their first corner: 0 top (TL-TR), 1 right (TR-BR), 2 bottom (BR-BL), 3 left (BL-TL).
 // The warp is a Coons patch of the four sides built in the rectified space and then mapped through the
 //  homography: rectified(u, v) = (u, v) + the blended side offsets, photo = H(rectified).  With every bend 0
 //  the offsets vanish and this is exactly the plain homography - a Coons patch built in the photo instead
 //  would be bilinear there, and lose the perspective of every straight page.
+// Every `shift` argument may be NULL (all sides peak in the middle).
 static const real MAX_EDGE_BEND = real(0.3);  // beyond this, opposite sides can meet
+static const real MAX_EDGE_SHIFT = real(0.4);  // the handle stays in the middle 80% of its side
 static const int EDGE_TOP = 0, EDGE_RIGHT = 1, EDGE_BOTTOM = 2, EDGE_LEFT = 3;
 
 bool hasEdgeBends(const real bend[4]);
+// a side's normal offset at t in [0, 1] (its own axis, u or v) per unit bend: 0 at both ends, 1 at 0.5 + shift
+real edgeBow(real t, real shift);
 // the rectified point for (u, v) in the unit square (exactly (u, v) when no side is bent)
-Point bentUnitPoint(const real bend[4], real u, real v);
-// where a side's middle handle is in the photo
-Point edgeHandlePoint(const Point quad[4], const real bend[4], int edge);
-// the bend that puts a side's handle nearest `point`: the handle moves on a straight line through the
-//  side's (perspective) middle, along its normal; clamped to +-MAX_EDGE_BEND
-real edgeBendForPoint(const Point quad[4], int edge, Point point);
+Point bentUnitPoint(const real bend[4], const real shift[4], real u, real v);
+// where a side's handle is in the photo
+Point edgeHandlePoint(const Point quad[4], const real bend[4], const real shift[4], int edge);
+// the bend and shift that put a side's handle at `point` (clamped to +-MAX_EDGE_BEND, +-MAX_EDGE_SHIFT);
+//  false, leaving both alone, if the point is past the photo's horizon
+bool edgeHandleForPoint(const Point quad[4], int edge, Point point, real* bend, real* shift);
 // the closed outline in the photo, starting and ending at TL, samplesPerEdge segments per side
-void bentQuadOutline(const Point quad[4], const real bend[4], int samplesPerEdge, std::vector<Point>* outline);
+void bentQuadOutline(const Point quad[4], const real bend[4], const real shift[4], int samplesPerEdge,
+    std::vector<Point>* outline);
 // quadOutputSize measured along the curved sides (identical to it when no side is bent)
-void bentQuadOutputSize(const Point quad[4], const real bend[4], int maxdim, int* dstw, int* dsth);
+void bentQuadOutputSize(const Point quad[4], const real bend[4], const real shift[4], int maxdim,
+    int* dstw, int* dsth);
 // flatten the region bounded by the four (possibly curved) sides onto the whole of dstPix; always takes the
 //  per-pixel path (warpQuadRGBA is faster for straight sides and gives the same pixels, within rounding);
 //  supersample as warpPerspectiveRGBA
 void warpBentQuadRGBA(const unsigned int* srcPix, int srcw, int srch,
-    unsigned int* dstPix, int dstw, int dsth, const Point quad[4], const real bend[4],
+    unsigned int* dstPix, int dstw, int dsth, const Point quad[4], const real bend[4], const real shift[4],
     int supersample = 0, ThreadPool* pool = NULL);
